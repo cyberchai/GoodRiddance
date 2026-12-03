@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import Icon from './Icon'
+import { postForEvents } from './agent'
 
 const statusLabels = { working: 'Searching', found: 'Email found', 'not-found': 'No email listed', failed: 'Stopped' }
 // The status badge's color: green with an email, amber once the agent stops without one.
@@ -7,23 +8,8 @@ const statusClasses = { working: '', found: 'ready', 'not-found': 'failed', fail
 
 // Runs the contact agent (server/contactAgent.js) for a restaurant. The server streams
 // its progress as one JSON event per line, which `onEvent` gets as each one arrives.
-async function streamContactSearch(restaurantId, onEvent, signal) {
-  const res = await fetch(`/api/find-contact/${encodeURIComponent(restaurantId)}`, { method: 'POST', signal }).catch((err) => {
-    throw signal.aborted ? err : new Error('Couldn’t reach the GoodRiddance server. Check your connection.')
-  })
-  if (!res.ok) {
-    const body = await res.json().catch(() => ({}))
-    throw new Error(body.error ?? `HTTP ${res.status}`)
-  }
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
-  let partial = ''
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return
-    const lines = (partial + value).split('\n')
-    partial = lines.pop()
-    lines.filter(Boolean).forEach((line) => onEvent(JSON.parse(line)))
-  }
+function streamContactSearch(restaurantId, onEvent, signal) {
+  return postForEvents(`/api/find-contact/${encodeURIComponent(restaurantId)}`, undefined, onEvent, signal)
 }
 
 // A run with one more event from the server applied. Steps arrive again by id as they finish.

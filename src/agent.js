@@ -2,42 +2,73 @@
 // call per request. This loop runs the tools the model asks for here, where the
 // restaurant's data and the page are, and sends back their results until done.
 
-async function callAgent(name, contents, signal) {
-  const res = await fetch(`/api/agent/${name}`, {
+// POSTs to one of our streaming routes and passes `onEvent` each JSON line it sends
+// back, as it arrives.
+export async function postForEvents(url, body, onEvent, signal) {
+  const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ contents }),
+    ...(body !== undefined && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     signal,
   }).catch((err) => {
     throw signal?.aborted ? err : new Error('Couldn’t reach the GoodRiddance server. Check your connection.')
   })
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`)
-  return body
+  if (!res.ok) {
+    const { error } = await res.json().catch(() => ({}))
+    throw new Error(error ?? `HTTP ${res.status}`)
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
+  let partial = ''
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return
+      const lines = (partial + value).split('\n')
+      partial = lines.pop()
+      lines.filter(Boolean).forEach((line) => onEvent(JSON.parse(line)))
+    }
+  } finally {
+    // If onEvent throws, this closes the connection, which stops the server's turn too.
+    reader.cancel().catch(() => {})
+  }
+}
+
+// One turn: Gemini's whole answer, once it has finished streaming. `onEvent` sees the
+// tool calls as they're written (see server/stream.js).
+async function callAgent(name, contents, signal, onEvent) {
+  let model = ''
+  let content = null
+  await postForEvents(`/api/agent/${name}`, { contents }, (event) => {
+    if (event.type === 'error') throw new Error(event.error)
+    if (event.type === 'start') model = event.model
+    if (event.type === 'done') content = event.content
+    onEvent?.({ ...event, model })
+  }, signal)
+  if (!content) throw new Error('The connection to Gemini dropped before it finished.')
+  return { model, content }
 }
 
 // `tools` maps each tool's name to a function of the call's args that returns its
 // result. A result of { error } lets the model correct itself; one with `done: true`
-// ends the run. `onCall` sees each call with its result, in order.
-export async function runAgent({ name, prompt, tools, onCall, signal, maxTurns = 16 }) {
+// ends the run. `onCall` sees each call with its result, in order, as soon as Gemini
+// has written it, and `onPartial` sees a call's arguments while they're being written.
+export async function runAgent({ name, prompt, tools, onCall, onPartial, signal, maxTurns = 16 }) {
   const contents = [{ role: 'user', parts: [{ text: prompt }] }]
   for (let turn = 0; turn < maxTurns; turn++) {
-    const { model, content } = await callAgent(name, contents, signal)
-    signal?.throwIfAborted()
-    // Sent back exactly as received: Gemini 3 needs the thought signatures in it.
-    contents.push(content)
-    const calls = content.parts.filter((part) => part.functionCall).map((part) => part.functionCall)
-    if (!calls.length) throw new Error('The agent stopped without finishing.')
-
+    const results = []
     let done = false
-    const results = calls.map(({ id, name: tool, args = {} }) => {
+    const { content } = await callAgent(name, contents, signal, ({ type, id, name: tool, args = {}, model }) => {
+      if (type === 'partial') onPartial?.({ id, name: tool, args, model })
+      if (type !== 'call') return
       const result = Object.hasOwn(tools, tool) ? tools[tool](args) : { error: `There is no tool named ${tool}.` }
       done ||= result.done === true
-      onCall?.({ name: tool, args, result, model })
-      return { functionResponse: { ...(id && { id }), name: tool, response: result } }
+      onCall?.({ id, name: tool, args, result, model })
+      results.push({ functionResponse: { ...(id && { id }), name: tool, response: result } })
     })
+    signal?.throwIfAborted()
+    if (!results.length) throw new Error('The agent stopped without finishing.')
     if (done) return
-    contents.push({ role: 'user', parts: results })
+    // Sent back exactly as received: Gemini 3 needs the thought signatures in it.
+    contents.push(content, { role: 'user', parts: results })
   }
   throw new Error(`The agent didn’t finish in ${maxTurns} turns.`)
 }

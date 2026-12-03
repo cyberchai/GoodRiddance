@@ -1,4 +1,6 @@
+import { useEffect, useRef } from 'react'
 import Icon from './Icon'
+import { prefersReducedMotion } from './Analytics'
 
 const statusLabels = { queued: 'Queued', working: 'Working', ready: 'Ready for review', failed: 'Stopped' }
 
@@ -10,7 +12,7 @@ function modelName(id) {
 // What the agent is doing right now, for a row's status line and the timeline.
 export function draftProgress(opportunity, draft) {
   const total = opportunity.form.fields.length
-  const filled = opportunity.form.fields.filter((f) => draft?.fields[f.id]).length
+  const filled = opportunity.form.fields.filter((f) => draft?.fields[f.id] && f.id !== draft.activeField).length
   switch (draft?.status) {
     case 'queued': return 'Gemini will draft this next'
     case 'working': return `Gemini is drafting · ${filled} of ${total} fields`
@@ -24,7 +26,8 @@ export function draftProgress(opportunity, draft) {
 function pendingStep(o, draft) {
   if (draft.status === 'queued') return 'Waiting for the other draft'
   const active = o.form.fields.find((f) => f.id === draft.activeField)
-  return active ? `Filling “${active.label}”` : 'Thinking…'
+  if (active) return `Filling “${active.label}”`
+  return draft.steps.length ? 'Writing…' : 'Thinking…'
 }
 
 // Until the draft is ready a select shows as text, so the agent can be seen typing into it.
@@ -39,6 +42,11 @@ function fieldInput(f, editable, props) {
 export default function AgentRun({ opportunity: o, draft, onEdit, onRedo, onReplay, canReplay }) {
   const editable = draft.status === 'ready'
   const busy = draft.status === 'working' || draft.status === 'queued'
+  // Keep the field Gemini is writing in view as it works down the form.
+  const filling = useRef(null)
+  useEffect(() => {
+    filling.current?.scrollIntoView({ block: 'nearest', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }, [draft.activeField])
 
   return (
     <div className="agent-run">
@@ -79,9 +87,10 @@ export default function AgentRun({ opportunity: o, draft, onEdit, onRedo, onRepl
               placeholder: busy ? 'The agent will fill this' : '',
               onChange: (e) => onEdit(f.id, e.target.value),
             }
+            const active = draft.activeField === f.id
             return (
-              <label key={f.id} className={draft.activeField === f.id ? 'filling' : ''}>
-                {f.label}
+              <label key={f.id} ref={active ? filling : null} className={active ? 'filling' : ''}>
+                <span className="field-label">{f.label}{active && <span className="field-typing"><span className="agent-pulse" /> Gemini is writing</span>}</span>
                 {fieldInput(f, editable, props)}
                 {field?.source && <span className="source-chip"><Icon name="receipt" size={12} /> {field.source}</span>}
               </label>

@@ -28,8 +28,8 @@ A **Restaurant view | Customer view** switch in the bottom-right corner jumps be
 - **Firestore** (`ruthai26nyc-2612`, `us-east4`) — where the data lives. `npm run seed`
   loads the JSON into the `restaurants` collection and the `meta/oysterDataset` doc.
 - `server/index.js` — Express server on **Cloud Run** that serves the built React app,
-  `GET /api/restaurants` from Firestore, `POST /api/agent/:name`, one Gemini turn for an
-  agent defined in `server/agents.js`, and `POST /api/find-contact/:id`, which runs the
+  `GET /api/restaurants` from Firestore, `POST /api/agent/:name`, which streams one Gemini
+  turn for an agent defined in `server/agents.js` (`server/stream.js`), and `POST /api/find-contact/:id`, which runs the
   contact agent (`server/contactAgent.js`) and streams its steps.
 - `src/` — the merchant portal: Menu, Pickups, Grants, NYC network and GoodRiddance pages. Mock
   data lives in `src/shellData.js` (restaurant, pickups, BOP facts) and `src/opportunities.js`
@@ -44,7 +44,7 @@ A **Restaurant view | Customer view** switch in the bottom-right corner jumps be
 - **Grants** (`apply`): when the owner opens Grants, an agent starts on each application the
   restaurant is eligible for. It reads the form and the restaurant's shell data through tools,
   fills every field with a cited source, and hands the draft over for approval. Its steps
-  play out on the page. If a live run fails, the owner can play a recorded real run instead,
+  play out on the page, and each field fills in as Gemini writes it. If a live run fails, the owner can play a recorded real run instead,
   labelled as recorded (`src/agentRecordings.js`).
 - **NYC network** (`invite`): "Invite to recycle" writes an email to that restaurant from its
   DoorDash menu and Harbor & Hearth's results.
@@ -58,6 +58,9 @@ A **Restaurant view | Customer view** switch in the bottom-right corner jumps be
 The server calls Gemini on Vertex AI as Cloud Run's service account, so no API key is needed.
 The model is `gemini-3.8-flash` unless `GEMINI_MODEL` is set. The server holds each agent's
 prompt, tools and limits; the browser runs the tools (`src/agent.js`, `src/grantAgent.js`).
+Requests use Vertex's Priority PayGo tier, which costs more per token but skips the 10–60 s
+queue that standard requests often wait in. A turn that still hasn't started answering after
+3 s is sent again (`server/stream.js`).
 The agent API isn't on the deployed service until you deploy, so to try a change locally run
 the server yourself (it uses your gcloud application-default login):
 

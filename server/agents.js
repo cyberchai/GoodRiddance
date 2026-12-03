@@ -55,8 +55,10 @@ export const agents = {
         },
       ],
     }],
-    // Every turn must call a tool, so a run only ends at submit_for_review.
-    toolConfig: { functionCallingConfig: { mode: 'ANY' } },
+    // Every turn must call a tool, so a run only ends at submit_for_review. Arguments
+    // stream as they're written, so the page can show each field being typed.
+    toolConfig: { functionCallingConfig: { mode: 'ANY', streamFunctionCallArguments: true } },
+    // The least thinking this model allows. A budget of 0 is accepted but no faster.
     thinkingConfig: { thinkingLevel: 'LOW' },
     maxOutputTokens: 4096,
   },

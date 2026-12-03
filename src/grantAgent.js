@@ -6,7 +6,7 @@ import { eligibility } from './opportunities'
 import { bop, carriers, formatDate, oysterItems, oystersPerShell, pickupHistory, restaurant, shellTotals, weeklyShells } from './shellData'
 
 const stepGap = 350 // ms between steps on screen
-const typingTime = 700 // ms to type out one field
+const typingTime = 700 // ms to type out one field of a recorded run
 
 function wordCount(text) {
   return text.split(/\s+/).filter(Boolean).length
@@ -87,40 +87,69 @@ function stepFor(o, { name, args, result }) {
   }
 }
 
-// Gemini often makes several calls at once. This plays them back one at a time,
-// typing each field's value, so people can follow what the agent did.
+// Shows the agent's work in the draft. In a live run each field fills in as Gemini
+// writes it; a recorded run, or a call that arrived whole, is typed out here instead.
+// Steps are shown one at a time, so people can follow what the agent did.
 function presenter(o, signal, update) {
   const instant = prefersReducedMotion()
   const wait = (ms) => (instant ? null : new Promise((resolve) => setTimeout(resolve, ms)))
+  const isField = (id) => o.form.fields.some((f) => f.id === id)
+  const written = {} // each live fill_field call's value so far, by call id
+  const typed = {} // how much of it is on screen
+  const accepted = {} // each field's last value that fill_field accepted
   let shown = Promise.resolve()
+  const queue = (show) => { shown = shown.then(() => !signal.aborted && show()) }
+
+  function writing({ id, name, args, model }) {
+    if (name !== 'fill_field' || !isField(args.field_id)) return
+    written[id] = args.value ?? ''
+    queue(() => typeLive(id, args.field_id, model))
+  }
+
+  // Gemini's text arrives a phrase at a time. It's typed out a few characters a frame,
+  // faster when it falls behind, so it keeps up with Gemini.
+  async function typeLive(id, fieldId, model) {
+    update({ model, activeField: fieldId })
+    typed[id] ??= 0
+    while (typed[id] < written[id].length && !signal.aborted) {
+      const behind = written[id].length - typed[id]
+      typed[id] += instant ? behind : Math.max(3, Math.ceil(behind / 8))
+      const value = written[id].slice(0, typed[id])
+      update((d) => ({ fields: { ...d.fields, [fieldId]: { value } } }))
+      await wait(16)
+    }
+  }
 
   async function present(call) {
-    const { name, args, result } = call
-    const step = stepFor(o, call)
-    const id = args.field_id
+    const { id, name, args, result } = call
+    const fieldId = args.field_id
+    const live = Object.hasOwn(written, id) // already typed out as Gemini wrote it
     const field = name === 'fill_field' && !result.error ? { value: String(args.value).trim(), source: args.source } : null
-    if (field && !instant) {
+    if (field && !live && !instant) {
       const frames = Math.min(24, field.value.length)
-      update({ activeField: id })
+      update({ activeField: fieldId })
       for (let i = 1; i <= frames && !signal.aborted; i++) {
         const partial = field.value.slice(0, Math.ceil((field.value.length * i) / frames))
-        update((d) => ({ fields: { ...d.fields, [id]: { ...field, value: partial } } }))
+        update((d) => ({ fields: { ...d.fields, [fieldId]: { ...field, value: partial } } }))
         await wait(typingTime / frames)
       }
     }
     if (signal.aborted) return
+    if (field) accepted[fieldId] = field
     update((d) => ({
       model: call.model ?? d.model,
-      steps: [...d.steps, step],
+      steps: [...d.steps, stepFor(o, call)],
       activeField: null,
-      ...(field && { fields: { ...d.fields, [id]: field } }),
+      // A value fill_field turned down goes back to the last one it accepted.
+      ...(name === 'fill_field' && isField(fieldId) && { fields: { ...d.fields, [fieldId]: accepted[fieldId] } }),
       ...(result.done && { note: result.note }),
     }))
-    await wait(stepGap)
+    if (!live) await wait(stepGap)
   }
 
   return {
-    show: (call) => { shown = shown.then(() => !signal.aborted && present(call)) },
+    partial: writing,
+    show: (call) => queue(() => present(call)),
     finished: () => shown,
   }
 }
@@ -165,6 +194,7 @@ export function useGrantDrafts() {
           prompt: `Draft the ${o.name} application (${o.detail}) for ${restaurant.name}.`,
           tools,
           signal,
+          onPartial: screen.partial,
           onCall: (call) => {
             model = call.model
             calls.push({ name: call.name, args: call.args })

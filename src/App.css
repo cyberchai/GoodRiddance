@@ -259,6 +259,9 @@ code { font-size: 13px; }
 /* Answers grow to fit, where the browser supports it. */
 .agent-form textarea { field-sizing: content; min-height: 72px; max-height: 320px; }
 .agent-form label.filling input, .agent-form label.filling textarea { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-tint); }
+.field-label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.field-typing { display: inline-flex; align-items: center; color: var(--blue); font-size: 12px; font-weight: 500; }
+.field-typing .agent-pulse { width: 6px; height: 6px; margin: 0 6px 0 0; }
 .source-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 20px; background: var(--blue-tint); color: var(--blue); font-size: 11px; font-weight: 600; }
 .agent-note { display: flex; gap: 8px; margin: 0 16px 14px; padding: 10px 12px; border-radius: 8px; background: var(--blue-tint); color: var(--blue); font-size: 13px; line-height: 1.45; }
 .agent-note svg { flex-shrink: 0; margin-top: 2px; }

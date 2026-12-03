@@ -4,10 +4,18 @@ import { Firestore } from '@google-cloud/firestore'
 import { GoogleGenAI } from '@google/genai'
 import { agents } from './agents.js'
 import { findContact } from './contactAgent.js'
+import { answerFrom, firstToAnswer } from './stream.js'
 
 // On Cloud Run these authenticate as the service's runtime service account.
 const db = new Firestore()
-const ai = new GoogleGenAI({ enterprise: true, project: process.env.GOOGLE_CLOUD_PROJECT ?? 'ruthai26nyc-2612', location: 'global' })
+// Priority PayGo: standard requests often wait 10–60 s for capacity before Gemini
+// starts answering, which stalls a live demo. Priority ones skip that queue.
+const ai = new GoogleGenAI({
+  enterprise: true,
+  project: process.env.GOOGLE_CLOUD_PROJECT ?? 'ruthai26nyc-2612',
+  location: 'global',
+  httpOptions: { headers: { 'X-Vertex-AI-LLM-Shared-Request-Type': 'priority' } },
+})
 const model = process.env.GEMINI_MODEL ?? 'gemini-3.8-flash'
 const app = express()
 
@@ -50,8 +58,9 @@ function isConversation(contents) {
     (message?.role === 'user' || message?.role === 'model') && Array.isArray(message.parts) && message.parts.length > 0 && message.parts.every(isAllowedPart))
 }
 
-// One Gemini turn for a named agent in agents.js. The browser runs any tools the
-// model calls and posts the conversation again with their results (src/agent.js).
+// One Gemini turn for a named agent in agents.js, streamed as JSON lines: `start`, each
+// tool call as it's written (stream.js), then `done` with the whole answer. The browser
+// runs the tools and posts the conversation again with their results (src/agent.js).
 app.post('/api/agent/:name', express.json({ limit: '64kb' }), async (req, res) => {
   const { name } = req.params
   const agent = Object.hasOwn(agents, name) ? agents[name] : null
@@ -60,16 +69,35 @@ app.post('/api/agent/:name', express.json({ limit: '64kb' }), async (req, res) =
   if (!isConversation(contents)) {
     return res.status(400).json({ error: 'Send 1 to 30 messages made of text, tool calls and tool results.' })
   }
-  const response = await ai.models.generateContent({
-    model,
-    contents,
-    config: { ...agent, httpOptions: { timeout: 30_000, retryOptions: { attempts: 2 } } },
+  const controller = new AbortController()
+  res.on('close', () => controller.abort())
+  const request = { model, contents, config: { ...agent, httpOptions: { timeout: 30_000, retryOptions: { attempts: 2 } } } }
+  // Errors before Gemini answers go to the error handler below, with their status.
+  const stream = await firstToAnswer(ai, request, controller.signal).catch((err) => {
+    if (!controller.signal.aborted) throw err
   })
-  const [candidate] = response.candidates ?? []
-  if (!candidate?.content?.parts?.length) {
-    return res.status(502).json({ error: `Gemini returned no answer (${candidate?.finishReason ?? 'no candidates'}).` })
+  if (!stream) return
+
+  res.type('application/x-ndjson').set('Cache-Control', 'no-store')
+  const emit = (event) => res.write(`${JSON.stringify(event)}\n`)
+  const answer = answerFrom(emit)
+  let finishReason
+  emit({ type: 'start', model })
+  try {
+    for (let chunk = stream.first; !chunk.done; chunk = await stream.chunks.next()) {
+      const [candidate] = chunk.value.candidates ?? []
+      finishReason = candidate?.finishReason ?? finishReason
+      candidate?.content?.parts?.forEach(answer.add)
+    }
+    const content = answer.content()
+    if (content.parts.length) emit({ type: 'done', content })
+    else emit({ type: 'error', error: `Gemini returned no answer (${finishReason ?? 'no candidates'}).` })
+  } catch (err) {
+    if (controller.signal.aborted) return
+    console.error(err)
+    emit({ type: 'error', error: errorMessage(err) })
   }
-  res.json({ model, content: candidate.content })
+  res.end()
 })
 
 // Runs the contact agent (contactAgent.js) on one of our restaurants, streaming its
@@ -97,10 +125,12 @@ app.use('/api', (err, req, res, _next) => {
   res.status(err.status >= 400 && err.status < 600 ? err.status : 500).json({ error: errorMessage(err) })
 })
 
-// Gemini's errors carry the API's whole JSON error body as their message.
+// Gemini's errors carry the API's whole JSON error body as their message, and a
+// streamed call's error wraps that body again.
 function errorMessage(err) {
   try {
-    return JSON.parse(err.message).error?.message ?? err.message
+    const inner = JSON.parse(err.message).error?.message
+    return inner ? errorMessage({ message: inner }) : err.message
   } catch {
     return err.message
   }
